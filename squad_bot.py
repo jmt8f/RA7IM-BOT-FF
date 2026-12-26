@@ -454,7 +454,7 @@ class SquadBot:
         finally:
             self._chat_recovering = False
 
-    async def join(self, team_code, timeout=12):
+    async def join(self, team_code, timeout=25):
         self._joined.clear()
         self.online_w.write(await JoinSq_original(str(team_code), self.key, self.iv))
         await self.online_w.drain()
