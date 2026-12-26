@@ -127,20 +127,22 @@ async def h_admin_page(request):
     return web.FileResponse(os.path.join(BASE, "static", "admin.html"))
 
 async def h_request_code(request):
-    return _json({"ok": False, "error": "email_verification_disabled"}, 410)
+    try: body=await request.json()
+    except Exception: return _json({"ok":False,"error":"bad_request"},400)
+    email=str(body.get("email","")); purpose=str(body.get("purpose","register"))
+    if purpose=='login':
+        ok,error=await asyncio.to_thread(auth.request_login_code,email,str(body.get("password","")))
+    else:
+        ok,error=await asyncio.to_thread(auth.request_email_code,email,'register')
+    return _json({"ok":bool(ok),"error":None if ok else error},200 if ok else 400)
 
 async def h_register(request):
     try: body = await request.json()
     except Exception: return _json({"ok":False,"error":"bad_request"},400)
     raw, tampered = auth.parse_device_cookie(request.cookies.get("ra7_device", ""))
     if tampered:
-        fph = auth.fingerprint_hash(request.headers.get("X-RA7-Fingerprint", ""))
-        with auth.db() as c:
-            owner = c.execute("SELECT id FROM users WHERE fingerprint_hash=?",(fph,)).fetchone()
-            if owner: c.execute("DELETE FROM sessions WHERE user_id=?",(owner["id"],))
-            c.execute("INSERT OR REPLACE INTO bans VALUES(?,?,?)",(fph,time.time()+7200,"tampered_device_cookie"))
-        resp = _json({"ok":False,"error":"device_cookie_tampered"},403)
-        return resp
+        # Invalid/edited browser cookie is replaced; it is not grounds for a ban.
+        raw = None
     fresh = raw is None
     raw = raw or secrets.token_urlsafe(32)
     user, error = await asyncio.to_thread(auth.register,str(body.get("email","")),str(body.get("password","")),str(body.get("code","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
@@ -161,14 +163,13 @@ async def h_login(request):
     try: body=await request.json()
     except Exception: return _json({"ok":False,"error":"bad_request"},400)
     raw,tampered=auth.parse_device_cookie(request.cookies.get("ra7_device",""))
-    if tampered:
-        return _json({"ok":False,"error":"device_cookie_tampered"},403)
+    if tampered: raw = None
     fresh=raw is None; raw=raw or secrets.token_urlsafe(32)
-    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
+    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""),str(body.get("code", "")) or None)
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
                         'rate_limited' if error == 'rate_limited' else 'login_failed', details=error)
-        resp=_json({"ok":False,"error":error},403 if "banned" in error else 401)
+        resp=_json({"ok":False,"error":error},429 if error == 'rate_limited' else 401)
         if fresh: auth.set_device_cookie(resp,raw)
         return resp
     auth.log_access(_client_ip(request), request.path, request.method, 'login_success', user["id"])
@@ -350,6 +351,16 @@ async def _build(j):
         if not login:
             raise RuntimeError("login")
 
+        if j.get("friend_uid"):
+            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
+            try:
+                ok, code = await friend.send_friend_request(login, j["friend_uid"])
+                j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
+                if not ok:
+                    log.warning("friend request failed for job %s: %s", j.get("token", "")[:8], code)
+            except Exception as friend_error:
+                j["friend_request"] = {"ok": False, "code": type(friend_error).__name__, "target_uid": j["friend_uid"]}
+                log.warning("friend request exception: %s", friend_error)
 
         j["stage"], j["msg"] = "connect", "connect"
         bot = SquadBot(login, on_close=lambda b, _t=j["token"]: jobs.get(_t, {}).update(state="closed") if jobs.get(_t) else None)
@@ -365,23 +376,9 @@ async def _build(j):
         if not auth.debit(j["user_id"], cost, "join_music_squad"):
             raise RuntimeError("insufficient_points_for_join")
         j["charged_join"] = cost
-        joined = await bot.join(j["team_code"], timeout=25)
+        joined = await bot.join(j["team_code"])
         if not joined:
             raise RuntimeError("team_join_failed")
-
-        # Send the optional friend request only after the squad join is confirmed.
-        # This keeps the game session focused on entering the team first.
-        if j.get("friend_uid"):
-            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
-            try:
-                ok, code = await friend.send_friend_request(login, j["friend_uid"])
-                j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
-                if not ok:
-                    log.warning("friend request failed for job %s: %s", j.get("token", "")[:8], code)
-            except Exception as friend_error:
-                j["friend_request"] = {"ok": False, "code": type(friend_error).__name__, "target_uid": j["friend_uid"]}
-                log.warning("friend request exception: %s", friend_error)
-
         j["stage"], j["state"], j["msg"] = "ready", "ready", "ready"
     except Exception as ex:
         safe_error = f"{j.get('stage')}: {type(ex).__name__}: {str(ex)[:240]}"
@@ -578,9 +575,6 @@ async def security_headers(request, handler):
         auth.log_access(_client_ip(request), request.path, request.method, 'visit')
     except Exception:
         log.exception("access audit write failed")
-    owner_path = request.path == "/admin-panel" or request.path.startswith(("/api/admin/", "/static/shared.css", "/static/admin.html"))
-    if not owner_path and auth.ip_banned(_client_ip(request)):
-        return web.Response(status=403, text="تم حظر عنوان IP الخاص بك من هذا الموقع.")
     response = await handler(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
