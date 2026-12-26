@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """RA7 MUSIC account, device, session, email verification and credits store."""
-import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3, smtplib
+import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3, smtplib, json, urllib.request
 from contextlib import contextmanager
 from email.message import EmailMessage
 from pathlib import Path
@@ -26,7 +26,7 @@ def _load_secret():
 SECRET = _load_secret()
 SESSION_HOURS = int(os.environ.get('RA7_SESSION_HOURS', '168'))
 COOKIE_SECURE = os.environ.get('RA7_COOKIE_SECURE', 'true').lower() in ('1','true','yes')
-BAN_IP = os.environ.get('RA7_BAN_IP', 'true').lower() in ('1','true','yes')
+BAN_IP = False  # Automatic IP bans are disabled; IP is audit-only.
 ADMIN_PASSWORD = os.environ.get('RA7_ADMIN_PASSWORD', 'RA7CSC')
 CREATE_COST = max(0, int(os.environ.get('RA7_CREATE_COST', '1')))
 JOIN_COST = max(0, int(os.environ.get('RA7_JOIN_COST', '1')))
@@ -63,7 +63,7 @@ def init_db():
         c.executescript('''
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,device_hash TEXT UNIQUE NOT NULL,fingerprint_hash TEXT UNIQUE,created REAL NOT NULL,verified INTEGER NOT NULL DEFAULT 0,points INTEGER NOT NULL DEFAULT 0,disabled INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER,role TEXT NOT NULL,expires REAL NOT NULL,created REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS email_codes(email TEXT PRIMARY KEY,code_hash TEXT NOT NULL,expires REAL NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_sent REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS email_codes(email TEXT PRIMARY KEY,code_hash TEXT NOT NULL,expires REAL NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_sent REAL NOT NULL,purpose TEXT NOT NULL DEFAULT 'register');
         CREATE TABLE IF NOT EXISTS bans(subject_hash TEXT PRIMARY KEY,until REAL NOT NULL,reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS transactions(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,delta INTEGER NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS admin_credentials(id INTEGER PRIMARY KEY CHECK(id=1),password_hash TEXT NOT NULL);
@@ -81,6 +81,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS extra_accounts(user_id INTEGER PRIMARY KEY,owner_id INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ip_bans(ip TEXT PRIMARY KEY,created REAL NOT NULL,reason TEXT NOT NULL);
         ''')
+        code_cols={r['name'] for r in c.execute('PRAGMA table_info(email_codes)')}
+        if 'purpose' not in code_cols: c.execute("ALTER TABLE email_codes ADD COLUMN purpose TEXT NOT NULL DEFAULT 'register'")
         cols={r['name'] for r in c.execute('PRAGMA table_info(users)')}
         if 'fingerprint_hash' not in cols: c.execute('ALTER TABLE users ADD COLUMN fingerprint_hash TEXT')
         c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_fingerprint ON users(fingerprint_hash) WHERE fingerprint_hash IS NOT NULL')
@@ -119,101 +121,107 @@ def new_session(user_id=None,role='user'):
     with db() as c: c.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',(_hash(token),user_id,role,now+SESSION_HOURS*3600,now))
     return token
 
-def request_email_code(email):
+def request_email_code(email, purpose='register'):
     email=email.strip().lower()
+    if purpose not in ('register','login'): return False,'bad_request'
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return False,'bad_email'
+    resend_key=os.environ.get('RA7_RESEND_API_KEY','').strip()
+    resend_sender=os.environ.get('RA7_RESEND_FROM','').strip()
     host=os.environ.get('RA7_SMTP_HOST'); user=os.environ.get('RA7_SMTP_USER'); password=os.environ.get('RA7_SMTP_PASSWORD'); sender=os.environ.get('RA7_SMTP_FROM',user or '')
-    if not all((host,user,password,sender)): return False,'email_service_not_configured'
+    use_resend=bool(resend_key and resend_sender)
+    if not use_resend and not all((host,user,password,sender)): return False,'email_service_not_configured'
     now=time.time()
     with db() as c:
+        exists=bool(c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone())
+        if purpose=='register' and exists: return False,'email_exists'
+        if purpose=='login' and not exists: return False,'invalid_login'
         row=c.execute('SELECT last_sent FROM email_codes WHERE email=?',(email,)).fetchone()
         if row and now-row['last_sent']<60: return False,'wait_before_retry'
-        if c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone(): return False,'email_exists'
         code=f'{secrets.randbelow(1000000):06d}'
-        c.execute('INSERT OR REPLACE INTO email_codes(email,code_hash,expires,attempts,last_sent) VALUES(?,?,?,?,?)',(email,_hash(code),now+OTP_MINUTES*60,0,now))
+        c.execute('INSERT OR REPLACE INTO email_codes(email,code_hash,expires,attempts,last_sent,purpose) VALUES(?,?,?,?,?,?)',(email,_hash(code),now+OTP_MINUTES*60,0,now,purpose))
     msg=EmailMessage(); msg['Subject']='RA7 MUSIC verification code'; msg['From']=sender; msg['To']=email
     msg.set_content(f'Your RA7 MUSIC verification code is: {code}\nIt expires in {OTP_MINUTES} minutes. If you did not request this, ignore this email.')
     try:
-        port=int(os.environ.get('RA7_SMTP_PORT','587'))
-        if port==465:
-            with smtplib.SMTP_SSL(host,port,timeout=15) as s: s.login(user,password); s.send_message(msg)
+        if use_resend:
+            payload=json.dumps({'from':resend_sender,'to':[email],'subject':msg['Subject'],'text':msg.get_content()}).encode()
+            req=urllib.request.Request('https://api.resend.com/emails',data=payload,headers={'Authorization':'Bearer '+resend_key,'Content-Type':'application/json'},method='POST')
+            with urllib.request.urlopen(req,timeout=15) as response:
+                if response.status not in (200,201,202): raise RuntimeError('resend_rejected')
         else:
-            with smtplib.SMTP(host,port,timeout=15) as s: s.starttls(); s.login(user,password); s.send_message(msg)
+            port=int(os.environ.get('RA7_SMTP_PORT','587'))
+            if port==465:
+                with smtplib.SMTP_SSL(host,port,timeout=15) as smtp: smtp.login(user,password); smtp.send_message(msg)
+            else:
+                with smtplib.SMTP(host,port,timeout=15) as smtp: smtp.starttls(); smtp.login(user,password); smtp.send_message(msg)
     except Exception:
         with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
         return False,'email_send_failed'
     return True,'sent'
 
+def request_login_code(email,password):
+    email=email.strip().lower()
+    with db() as c: row=c.execute('SELECT password_hash,disabled,verified FROM users WHERE email=?',(email,)).fetchone()
+    if not row or not _pw_ok(password,row['password_hash']): return False,'invalid_login'
+    if row['disabled']: return False,'account_disabled'
+    if not row['verified']: return False,'email_not_verified'
+    return request_email_code(email,'login')
+
+def _consume_email_code(c,email,code,purpose):
+    row=c.execute('SELECT code_hash,expires,attempts,purpose FROM email_codes WHERE email=?',(email,)).fetchone()
+    if not row or row['purpose']!=purpose: return False
+    if row['expires']<time.time() or row['attempts']>=5:
+        c.execute('DELETE FROM email_codes WHERE email=?',(email,)); return False
+    if not hmac.compare_digest(row['code_hash'],_hash(str(code or '').strip())):
+        c.execute('UPDATE email_codes SET attempts=attempts+1 WHERE email=?',(email,)); return False
+    c.execute('DELETE FROM email_codes WHERE email=?',(email,))
+    return True
+
 def register(email,password,otp,raw_device,ip,fingerprint):
-    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device); ih=ip_hash(ip); fh=fingerprint_hash(fingerprint)
-    if not fingerprint: return None,'device_fingerprint_missing'
+    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return None,'bad_email'
     if len(password)<10: return None,'weak_password'
     with db() as c:
-        subjects=[dh,fh]+([ih] if BAN_IP else [])
+        if not _consume_email_code(c,email,otp,'register'): return None,'invalid_or_expired_code'
+        # No IP/device/fingerprint bans. Preserve owner-approved extra-account support.
         pro=c.execute('SELECT user_id FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()
-        for subject in ([] if pro else subjects):
-            b=c.execute('SELECT until FROM bans WHERE subject_hash=?',(subject,)).fetchone()
-            if b and b['until']>now: return None,'banned_2h'
-        # Email OTP is disabled by design: account access is protected by password,
-        # device binding, rate limits and server-side IP risk monitoring.
-        existing=c.execute('SELECT id FROM users WHERE device_hash=? OR fingerprint_hash=?',(dh,fh)).fetchone()
-        if existing and not pro:
-            c.execute('DELETE FROM sessions WHERE user_id=?',(existing['id'],))
-            c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(dh,now+7200,'duplicate_device_registration'))
-            c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(fh,now+7200,'duplicate_device_registration'))
-            if BAN_IP: c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(ih,now+7200,'duplicate_device_registration'))
-            return None,'duplicate_device_banned'
+        stored_dh=('extra:'+secrets.token_hex(16)) if pro or c.execute('SELECT 1 FROM users WHERE device_hash=?',(dh,)).fetchone() else dh
+        points=0 if pro else WELCOME_POINTS
         try:
-            cur=c.execute('INSERT INTO users(email,password_hash,device_hash,fingerprint_hash,created,verified,points) VALUES(?,?,?,?,?,1,?)',(email,_pw_hash(password),'extra:'+secrets.token_hex(16) if pro else dh,None if pro else fh,now,0 if pro else WELCOME_POINTS))
+            cur=c.execute('INSERT INTO users(email,password_hash,device_hash,fingerprint_hash,created,verified,points) VALUES(?,?,?,?,?,1,?)',(email,_pw_hash(password),stored_dh,None,now,points))
             uid=cur.lastrowid
-            if pro: c.execute('INSERT INTO extra_accounts VALUES(?,?)',(uid,pro['user_id']))
-            else: c.execute('INSERT INTO transactions(user_id,delta,reason,created) VALUES(?,?,?,?)',(uid,WELCOME_POINTS,'welcome_bonus_first_signup',now))
-            c.execute('DELETE FROM email_codes WHERE email=?',(email,))
+            if pro:
+                c.execute('INSERT INTO extra_accounts VALUES(?,?)',(uid,pro['user_id']))
+            else:
+                c.execute('INSERT INTO transactions(user_id,delta,reason,created) VALUES(?,?,?,?)',(uid,WELCOME_POINTS,'welcome_bonus_first_signup',now))
         except sqlite3.IntegrityError:
             return None,'email_exists'
-    return {'id':uid,'email':email,'points':0 if pro else WELCOME_POINTS},'ok'
+    return {'id':uid,'email':email,'points':points},'ok'
 
-def login(email,password,raw_device,ip,fingerprint):
-    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device); ih=ip_hash(ip); fh=fingerprint_hash(fingerprint)
-    if not fingerprint: return None,'device_fingerprint_missing'
+def login(email,password,raw_device,ip,fingerprint,otp=None):
+    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
     with db() as c:
-        rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fh,)).fetchone()
-        if rate and now-rate['window_start']<900 and rate['attempts']>=10: return None,'rate_limited'
-        if not rate or now-rate['window_start']>=900:
-            c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,0)',(fh,now))
-    with db() as c:
-        subjects=[dh,fh]+([ih] if BAN_IP else [])
+        rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fingerprint or email,)).fetchone()
+        if rate and now-rate['window_start']<900 and rate['attempts']>=20: return None,'rate_limited'
         u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
         ok=bool(u and _pw_ok(password,u['password_hash']))
-        is_pro=ok and bool(c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(u['id'],)).fetchone())
-        exempt=is_pro or bool(c.execute('SELECT 1 FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()) or (ok and bool(c.execute('SELECT 1 FROM extra_accounts e JOIN pro_users p ON p.user_id=e.owner_id WHERE e.user_id=?',(u['id'],)).fetchone()))
-        for subject in ([] if exempt else subjects):
-            b=c.execute('SELECT until FROM bans WHERE subject_hash=?',(subject,)).fetchone()
-            if b and b['until']>now: return None,'banned_2h'
         if not ok:
-            row=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fh,)).fetchone()
+            row=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fingerprint or email,)).fetchone()
             start=row['window_start'] if row and now-row['window_start']<900 else now
             attempts=(row['attempts'] if row and now-row['window_start']<900 else 0)+1
-            c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(fh,start,attempts))
+            c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(fingerprint or email,start,attempts))
             return None,'invalid_login'
-        c.execute('DELETE FROM login_attempts WHERE ip_hash=?',(fh,))
         if u['disabled']: return None,'account_disabled'
         if not u['verified']: return None,'email_not_verified'
-        if is_pro: c.execute('INSERT OR IGNORE INTO pro_devices VALUES(?,?)',(dh,u['id']))
-        if exempt: return {'id':u['id'],'email':u['email'],'points':u['points']},'ok'
-        if u['device_hash'].startswith('extra:'):
-            try: c.execute('UPDATE users SET device_hash=?,fingerprint_hash=? WHERE id=?',(dh,fh,u['id']))
-            except sqlite3.IntegrityError: return None,'device_in_use_contact_admin'
+        is_pro=bool(c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(u['id'],)).fetchone())
+        extra_owner=c.execute('SELECT owner_id FROM extra_accounts WHERE user_id=?',(u['id'],)).fetchone()
+        exempt=is_pro or bool(c.execute('SELECT 1 FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()) or bool(extra_owner and c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(extra_owner['owner_id'],)).fetchone())
+        if exempt:
+            c.execute('INSERT OR IGNORE INTO pro_devices VALUES(?,?)',(dh,u['id']))
         elif not hmac.compare_digest(u['device_hash'],dh):
-            c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(dh,now+7200,'device_mismatch'))
-            c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(fh,now+7200,'device_mismatch'))
-            if BAN_IP: c.execute('INSERT OR REPLACE INTO bans VALUES(?,?,?)',(ih,now+7200,'device_mismatch'))
-            return None,'device_mismatch_banned'
-        if not u['fingerprint_hash'] and not u['device_hash'].startswith('extra:'):
-            try: c.execute('UPDATE users SET fingerprint_hash=? WHERE id=?',(fh,u['id']))
-            except sqlite3.IntegrityError: return None,'device_mismatch_banned'
-        c.execute('UPDATE users SET points=points WHERE id=?',(u['id'],))
+            if not _consume_email_code(c,email,otp,'login'):
+                return None,'device_verification_required'
+            c.execute('UPDATE users SET device_hash=?,fingerprint_hash=NULL WHERE id=?',(dh,u['id']))
+        c.execute('DELETE FROM login_attempts WHERE ip_hash=?',(fingerprint or email,))
         return {'id':u['id'],'email':u['email'],'points':u['points']},'ok'
 
 def logout(token):
@@ -343,7 +351,8 @@ def admin_unban_ip(ip):
     return True
 
 def ip_banned(ip):
-    with db() as c: return bool(c.execute('SELECT 1 FROM ip_bans WHERE ip=?',(_norm_ip(ip),)).fetchone())
+    # IP records are retained for admin audit only; never deny site access by IP.
+    return False
 
 def admin_banned_ips():
     with db() as c: return [dict(x) for x in c.execute('SELECT ip,created FROM ip_bans ORDER BY created DESC')]
