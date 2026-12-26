@@ -350,16 +350,6 @@ async def _build(j):
         if not login:
             raise RuntimeError("login")
 
-        if j.get("friend_uid"):
-            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
-            try:
-                ok, code = await friend.send_friend_request(login, j["friend_uid"])
-                j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
-                if not ok:
-                    log.warning("friend request failed for job %s: %s", j.get("token", "")[:8], code)
-            except Exception as friend_error:
-                j["friend_request"] = {"ok": False, "code": type(friend_error).__name__, "target_uid": j["friend_uid"]}
-                log.warning("friend request exception: %s", friend_error)
 
         j["stage"], j["msg"] = "connect", "connect"
         bot = SquadBot(login, on_close=lambda b, _t=j["token"]: jobs.get(_t, {}).update(state="closed") if jobs.get(_t) else None)
@@ -375,9 +365,23 @@ async def _build(j):
         if not auth.debit(j["user_id"], cost, "join_music_squad"):
             raise RuntimeError("insufficient_points_for_join")
         j["charged_join"] = cost
-        joined = await bot.join(j["team_code"])
+        joined = await bot.join(j["team_code"], timeout=25)
         if not joined:
             raise RuntimeError("team_join_failed")
+
+        # Send the optional friend request only after the squad join is confirmed.
+        # This keeps the game session focused on entering the team first.
+        if j.get("friend_uid"):
+            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
+            try:
+                ok, code = await friend.send_friend_request(login, j["friend_uid"])
+                j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
+                if not ok:
+                    log.warning("friend request failed for job %s: %s", j.get("token", "")[:8], code)
+            except Exception as friend_error:
+                j["friend_request"] = {"ok": False, "code": type(friend_error).__name__, "target_uid": j["friend_uid"]}
+                log.warning("friend request exception: %s", friend_error)
+
         j["stage"], j["state"], j["msg"] = "ready", "ready", "ready"
     except Exception as ex:
         safe_error = f"{j.get('stage')}: {type(ex).__name__}: {str(ex)[:240]}"
