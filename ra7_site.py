@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RA7 MUSIC — website + personal bot manager.
+"""RA7 MUSIC â€” website + personal bot manager.
 
 Flow: the visitor types their game UID and region -> the site generates a fresh guest account,
 logs it in, brings it online and sends ONE friend request to that UID. After the visitor accepts,
@@ -131,7 +131,7 @@ async def h_request_code(request):
     except Exception: return _json({"ok":False,"error":"bad_request"},400)
     email=str(body.get("email","")); purpose=str(body.get("purpose","register"))
     if purpose=='login':
-        ok,error=await asyncio.to_thread(auth.request_login_code,email,str(body.get("password","")))
+        ok,error=await asyncio.to_thread(auth.request_login_code,email)
     else:
         ok,error=await asyncio.to_thread(auth.request_email_code,email,'register')
     return _json({"ok":bool(ok),"error":None if ok else error},200 if ok else 400)
@@ -165,7 +165,7 @@ async def h_login(request):
     raw,tampered=auth.parse_device_cookie(request.cookies.get("ra7_device",""))
     if tampered: raw = None
     fresh=raw is None; raw=raw or secrets.token_urlsafe(32)
-    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""),str(body.get("code", "")) or None)
+    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""),str(body.get("code", "")) or None)
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
                         'rate_limited' if error == 'rate_limited' else 'login_failed', details=error)
@@ -352,7 +352,7 @@ async def _build(j):
             raise RuntimeError("login")
 
         if j.get("friend_uid"):
-            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
+            j["stage"], j["msg"] = "friend", "Ø¥Ø±Ø³Ø§Ù„ Ø·Ù„Ø¨ Ø§Ù„ØµØ¯Ø§Ù‚Ø©"
             try:
                 ok, code = await friend.send_friend_request(login, j["friend_uid"])
                 j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
@@ -400,7 +400,7 @@ async def _build(j):
                 pass
 
 
-# ───────────── HTTP handlers ─────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ HTTP handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def _json(data, status=200):
     return web.json_response(data, status=status)
 
