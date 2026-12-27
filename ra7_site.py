@@ -125,8 +125,6 @@ async def h_login_page(request):
     site_key = os.environ.get("RA7_TURNSTILE_SITE_KEY", "").strip()
     page = page.replace("__RA7_TURNSTILE_SITE_KEY__", site_key)
     resp = web.Response(text=page, content_type="text/html", charset="utf-8")
-    if not request.cookies.get("ra7_device"):
-        auth.set_device_cookie(resp, secrets.token_urlsafe(32))
     return resp
 
 
@@ -177,56 +175,61 @@ async def h_request_code(request):
     return _json({"ok": False, "error": "email_verification_disabled"}, 410)
 
 async def h_register(request):
-    try: body = await request.json()
-    except Exception: return _json({"ok":False,"error":"bad_request"},400)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad_request"}, 400)
     captcha_ok, captcha_error = await _require_captcha(request, body)
-    if not captcha_ok: return _json({"ok":False,"error":captcha_error},400)
-    raw, tampered = auth.parse_device_cookie(request.cookies.get("ra7_device", ""))
-    if tampered:
-        fph = auth.fingerprint_hash(request.headers.get("X-RA7-Fingerprint", ""))
-        with auth.db() as c:
-            owner = c.execute("SELECT id FROM users WHERE fingerprint_hash=?",(fph,)).fetchone()
-            if owner: c.execute("DELETE FROM sessions WHERE user_id=?",(owner["id"],))
-            c.execute("INSERT OR REPLACE INTO bans VALUES(?,?,?)",(fph,time.time()+7200,"tampered_device_cookie"))
-        resp = _json({"ok":False,"error":"device_cookie_tampered"},403)
-        return resp
-    fresh = raw is None
-    raw = raw or secrets.token_urlsafe(32)
-    user, error = await asyncio.to_thread(auth.register,str(body.get("email","")),str(body.get("password","")),str(body.get("code","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
+    if not captcha_ok:
+        return _json({"ok": False, "error": captcha_error}, 400)
+    user, error = await asyncio.to_thread(
+        auth.register,
+        str(body.get("email", "")),
+        str(body.get("password", "")),
+        None,
+        _client_ip(request),
+        None,
+    )
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
-                        'register_blocked', details=error)
-        resp = _json({"ok":False,"error":error},403 if "banned" in error or "duplicate" in error else 400)
-        if fresh: auth.set_device_cookie(resp,raw)
-        return resp
-    auth.log_access(_client_ip(request), request.path, request.method, 'register_success', user["id"])
-    token=auth.new_session(user["id"],"user")
-    resp=_json({"ok":True,"user":user})
-    if fresh: auth.set_device_cookie(resp,raw)
-    auth.set_session_cookie(resp,token)
+                        "register_blocked", details=error)
+        return _json({"ok": False, "error": error},
+                     403 if "banned" in error or "duplicate" in error else 400)
+    auth.log_access(_client_ip(request), request.path, request.method,
+                    "register_success", user["id"])
+    token = auth.new_session(user["id"], "user")
+    resp = _json({"ok": True, "user": user})
+    auth.set_session_cookie(resp, token)
     return resp
 
+
 async def h_login(request):
-    try: body=await request.json()
-    except Exception: return _json({"ok":False,"error":"bad_request"},400)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad_request"}, 400)
     captcha_ok, captcha_error = await _require_captcha(request, body)
-    if not captcha_ok: return _json({"ok":False,"error":captcha_error},400)
-    raw,tampered=auth.parse_device_cookie(request.cookies.get("ra7_device",""))
-    if tampered:
-        return _json({"ok":False,"error":"device_cookie_tampered"},403)
-    fresh=raw is None; raw=raw or secrets.token_urlsafe(32)
-    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
+    if not captcha_ok:
+        return _json({"ok": False, "error": captcha_error}, 400)
+    user, error = await asyncio.to_thread(
+        auth.login,
+        str(body.get("email", "")),
+        str(body.get("password", "")),
+        None,
+        _client_ip(request),
+        None,
+    )
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
-                        'rate_limited' if error == 'rate_limited' else 'login_failed', details=error)
-        resp=_json({"ok":False,"error":error},403 if "banned" in error else 401)
-        if fresh: auth.set_device_cookie(resp,raw)
-        return resp
-    auth.log_access(_client_ip(request), request.path, request.method, 'login_success', user["id"])
-    token=auth.new_session(user["id"],"user")
-    resp=_json({"ok":True,"user":user})
-    if fresh: auth.set_device_cookie(resp,raw)
-    auth.set_session_cookie(resp,token)
+                        "rate_limited" if error == "rate_limited" else "login_failed",
+                        details=error)
+        return _json({"ok": False, "error": error},
+                     429 if error == "rate_limited" else 401)
+    auth.log_access(_client_ip(request), request.path, request.method,
+                    "login_success", user["id"])
+    token = auth.new_session(user["id"], "user")
+    resp = _json({"ok": True, "user": user})
+    auth.set_session_cookie(resp, token)
     return resp
 
 async def h_me(request):
@@ -461,8 +464,6 @@ def _json(data, status=200):
 
 async def h_index(request):
     resp = web.FileResponse(os.path.join(BASE, "static", "index.html"))
-    if not request.cookies.get("ra7_device"):
-        auth.set_device_cookie(resp, secrets.token_urlsafe(32))
     return resp
 
 

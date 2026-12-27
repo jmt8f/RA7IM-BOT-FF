@@ -87,22 +87,11 @@ def init_db():
         if not c.execute('SELECT 1 FROM admin_credentials WHERE id=1').fetchone():
             c.execute('INSERT INTO admin_credentials(id,password_hash) VALUES(1,?)',(_pw_hash(ADMIN_PASSWORD),))
 
-def _device_signature(raw): return hmac.new(SECRET,raw.encode(),hashlib.sha256).hexdigest()
-def make_device_cookie():
-    raw=secrets.token_urlsafe(32)
-    return raw+'.'+_device_signature(raw)
-def parse_device_cookie(value):
-    try:
-        raw,sig=value.rsplit('.',1)
-        if hmac.compare_digest(sig,_device_signature(raw)): return raw,False
-        return None,True
-    except Exception: return None, bool(value)
 def device_hash(raw): return _hash('device:'+raw)
 def ip_hash(ip): return _hash('ip:'+str(ip or 'unknown'))
 def fingerprint_hash(value): return _hash('fingerprint:'+str(value or ''))
 def cookie_kwargs(max_age):
     return dict(max_age=max_age,httponly=True,secure=COOKIE_SECURE,samesite='Lax',path='/')
-def set_device_cookie(resp, raw): resp.set_cookie('ra7_device',raw+'.'+_device_signature(raw),**cookie_kwargs(31536000))
 def set_session_cookie(resp, token): resp.set_cookie('ra7_session',token,**cookie_kwargs(SESSION_HOURS*3600))
 def clear_session_cookie(resp): resp.del_cookie('ra7_session',path='/')
 
@@ -119,29 +108,25 @@ def new_session(user_id=None,role='user'):
     with db() as c: c.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',(_hash(token),user_id,role,now+SESSION_HOURS*3600,now))
     return token
 
-def register(email,password,raw_device,ip,fingerprint):
-    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
+def register(email,password,raw_device=None,ip=None,fingerprint=None):
+    email=email.strip().lower(); now=time.time()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return None,'bad_email'
     if len(password)<10: return None,'weak_password'
+    # Device cookies are disabled. Store a unique internal account marker only for legacy DB schema compatibility.
+    stored_dh='account:'+secrets.token_hex(24)
+    points=WELCOME_POINTS
     with db() as c:
         if c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone(): return None,'email_exists'
-        # No IP/device/fingerprint bans. Preserve owner-approved extra-account support.
-        pro=c.execute('SELECT user_id FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()
-        stored_dh=('extra:'+secrets.token_hex(16)) if pro or c.execute('SELECT 1 FROM users WHERE device_hash=?',(dh,)).fetchone() else dh
-        points=0 if pro else WELCOME_POINTS
         try:
             cur=c.execute('INSERT INTO users(email,password_hash,device_hash,fingerprint_hash,created,verified,points) VALUES(?,?,?,?,?,1,?)',(email,_pw_hash(password),stored_dh,None,now,points))
             uid=cur.lastrowid
-            if pro:
-                c.execute('INSERT INTO extra_accounts VALUES(?,?)',(uid,pro['user_id']))
-            else:
-                c.execute('INSERT INTO transactions(user_id,delta,reason,created) VALUES(?,?,?,?)',(uid,WELCOME_POINTS,'welcome_bonus_first_signup',now))
+            c.execute('INSERT INTO transactions(user_id,delta,reason,created) VALUES(?,?,?,?)',(uid,WELCOME_POINTS,'welcome_bonus_first_signup',now))
         except sqlite3.IntegrityError:
             return None,'email_exists'
     return {'id':uid,'email':email,'points':points},'ok'
 
-def login(email,password,raw_device,ip,fingerprint):
-    email=email.strip().lower(); password=str(password or ''); now=time.time(); dh=device_hash(raw_device)
+def login(email,password,raw_device=None,ip=None,fingerprint=None):
+    email=email.strip().lower(); password=str(password or ''); now=time.time()
     rate_key=_hash('login:'+str(ip or 'unknown')+':'+email)
     with db() as c:
         rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(rate_key,)).fetchone()
@@ -154,13 +139,6 @@ def login(email,password,raw_device,ip,fingerprint):
             attempts=(rate['attempts'] if rate and now-rate['window_start']<900 else 0)+1
             c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(rate_key,start,attempts))
             return None,'invalid_login'
-        is_pro=bool(c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(u['id'],)).fetchone())
-        extra_owner=c.execute('SELECT owner_id FROM extra_accounts WHERE user_id=?',(u['id'],)).fetchone()
-        exempt=is_pro or bool(c.execute('SELECT 1 FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()) or bool(extra_owner and c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(extra_owner['owner_id'],)).fetchone())
-        if exempt:
-            c.execute('INSERT OR IGNORE INTO pro_devices VALUES(?,?)',(dh,u['id']))
-        elif not hmac.compare_digest(u['device_hash'],dh):
-            c.execute('UPDATE users SET device_hash=?,fingerprint_hash=NULL WHERE id=?',(dh,u['id']))
         c.execute('DELETE FROM login_attempts WHERE ip_hash=?',(rate_key,))
         return {'id':u['id'],'email':u['email'],'points':u['points']},'ok'
 
