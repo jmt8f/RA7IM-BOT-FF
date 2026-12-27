@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RA7 MUSIC â€” website + personal bot manager.
+"""RA7 MUSIC — website + personal bot manager.
 
 Flow: the visitor types their game UID and region -> the site generates a fresh guest account,
 logs it in, brings it online and sends ONE friend request to that UID. After the visitor accepts,
@@ -13,6 +13,7 @@ import json
 import asyncio
 import logging
 import secrets
+import urllib.request
 from aiohttp import web
 import auth_store as auth
 
@@ -115,10 +116,56 @@ def _auth_error():
     return _json({"ok": False, "error": "login_required"}, 401)
 
 async def h_login_page(request):
-    resp = web.FileResponse(os.path.join(BASE, "static", "login.html"))
+    path = os.path.join(BASE, "static", "login.html")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            page = f.read()
+    except OSError:
+        return web.Response(text="Login page unavailable", status=500)
+    site_key = os.environ.get("RA7_TURNSTILE_SITE_KEY", "").strip()
+    page = page.replace("__RA7_TURNSTILE_SITE_KEY__", site_key)
+    resp = web.Response(text=page, content_type="text/html", charset="utf-8")
     if not request.cookies.get("ra7_device"):
         auth.set_device_cookie(resp, secrets.token_urlsafe(32))
     return resp
+
+
+def _verify_turnstile(token, remote_ip, expected_host):
+    secret = os.environ.get("RA7_TURNSTILE_SECRET_KEY", "").strip()
+    if not secret:
+        return False, "captcha_not_configured"
+    if not token or len(token) > 2048:
+        return False, "captcha_required"
+    payload = {"secret": secret, "response": token}
+    if remote_ip and remote_ip != "unknown":
+        payload["remoteip"] = remote_ip
+    req = urllib.request.Request(
+        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if not result.get("success"):
+            log.warning("Turnstile rejected request: %s", result.get("error-codes", []))
+            return False, "captcha_failed"
+        verified_host = str(result.get("hostname", "")).lower()
+        host = str(expected_host or "").split(":", 1)[0].lower()
+        if verified_host and host and verified_host != host:
+            log.warning("Turnstile hostname mismatch: %s", verified_host)
+            return False, "captcha_failed"
+        return True, None
+    except Exception:
+        log.exception("Turnstile Siteverify request failed")
+        return False, "captcha_unavailable"
+
+
+async def _require_captcha(request, body):
+    token = str(body.get("captcha_token", ""))
+    ok, error = await asyncio.to_thread(_verify_turnstile, token, _client_ip(request), request.host)
+    return ok, error
 
 async def h_dashboard_page(request):
     return web.FileResponse(os.path.join(BASE, "static", "dashboard.html"))
@@ -126,26 +173,18 @@ async def h_dashboard_page(request):
 async def h_admin_page(request):
     return web.FileResponse(os.path.join(BASE, "static", "admin.html"))
 
-async def h_request_code(request):
-    try: body=await request.json()
-    except Exception: return _json({"ok":False,"error":"bad_request"},400)
-    email=str(body.get("email","")); purpose=str(body.get("purpose","register"))
-    if purpose=='login':
-        ok,error=await asyncio.to_thread(auth.request_login_code,email)
-    else:
-        ok,error=await asyncio.to_thread(auth.request_email_code,email,'register')
-    return _json({"ok":bool(ok),"error":None if ok else error},200 if ok else 400)
-
 async def h_register(request):
     try: body = await request.json()
     except Exception: return _json({"ok":False,"error":"bad_request"},400)
+    captcha_ok, captcha_error = await _require_captcha(request, body)
+    if not captcha_ok: return _json({"ok":False,"error":captcha_error},400)
     raw, tampered = auth.parse_device_cookie(request.cookies.get("ra7_device", ""))
     if tampered:
         # Invalid/edited browser cookie is replaced; it is not grounds for a ban.
         raw = None
     fresh = raw is None
     raw = raw or secrets.token_urlsafe(32)
-    user, error = await asyncio.to_thread(auth.register,str(body.get("email","")),str(body.get("password","")),str(body.get("code","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
+    user, error = await asyncio.to_thread(auth.register,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
                         'register_blocked', details=error)
@@ -162,10 +201,12 @@ async def h_register(request):
 async def h_login(request):
     try: body=await request.json()
     except Exception: return _json({"ok":False,"error":"bad_request"},400)
+    captcha_ok, captcha_error = await _require_captcha(request, body)
+    if not captcha_ok: return _json({"ok":False,"error":captcha_error},400)
     raw,tampered=auth.parse_device_cookie(request.cookies.get("ra7_device",""))
     if tampered: raw = None
     fresh=raw is None; raw=raw or secrets.token_urlsafe(32)
-    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""),str(body.get("code", "")) or None)
+    user,error=await asyncio.to_thread(auth.login,str(body.get("email","")),str(body.get("password","")),raw,_client_ip(request),request.headers.get("X-RA7-Fingerprint", ""))
     if not user:
         auth.log_access(_client_ip(request), request.path, request.method,
                         'rate_limited' if error == 'rate_limited' else 'login_failed', details=error)
@@ -352,7 +393,7 @@ async def _build(j):
             raise RuntimeError("login")
 
         if j.get("friend_uid"):
-            j["stage"], j["msg"] = "friend", "Ø¥Ø±Ø³Ø§Ù„ Ø·Ù„Ø¨ Ø§Ù„ØµØ¯Ø§Ù‚Ø©"
+            j["stage"], j["msg"] = "friend", "إرسال طلب الصداقة"
             try:
                 ok, code = await friend.send_friend_request(login, j["friend_uid"])
                 j["friend_request"] = {"ok": bool(ok), "code": str(code), "target_uid": j["friend_uid"]}
@@ -400,7 +441,7 @@ async def _build(j):
                 pass
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ HTTP handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ───────────── HTTP handlers ─────────────
 def _json(data, status=200):
     return web.json_response(data, status=status)
 
@@ -591,7 +632,6 @@ def build_app():
     app.router.add_get("/dashboard", h_dashboard_page)
     app.router.add_get("/admin-panel", h_admin_page)
     app.router.add_get("/health", h_health)
-    app.router.add_post("/api/auth/request-code", h_request_code)
     app.router.add_post("/api/auth/register", h_register)
     app.router.add_post("/api/auth/login", h_login)
     app.router.add_get("/api/auth/me", h_me)

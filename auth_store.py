@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""RA7 MUSIC account, device, session, email verification and credits store."""
-import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3, smtplib, json, urllib.request, logging
+"""RA7 MUSIC account, device, session, password authentication and credits store."""
+import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3
 from contextlib import contextmanager
-from email.message import EmailMessage
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -32,7 +31,6 @@ CREATE_COST = max(0, int(os.environ.get('RA7_CREATE_COST', '1')))
 JOIN_COST = max(0, int(os.environ.get('RA7_JOIN_COST', '1')))
 PLAY_COST = 0
 WELCOME_POINTS = 6
-OTP_MINUTES = int(os.environ.get('RA7_EMAIL_OTP_MINUTES', '10'))
 
 
 @contextmanager
@@ -121,82 +119,12 @@ def new_session(user_id=None,role='user'):
     with db() as c: c.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',(_hash(token),user_id,role,now+SESSION_HOURS*3600,now))
     return token
 
-def request_email_code(email, purpose='register'):
-    email=email.strip().lower()
-    if purpose not in ('register','login'): return False,'bad_request'
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return False,'bad_email'
-    resend_key=os.environ.get('RA7_RESEND_API_KEY','').strip()
-    resend_sender=os.environ.get('RA7_RESEND_FROM','').strip()
-    host=os.environ.get('RA7_SMTP_HOST','').strip(); user=os.environ.get('RA7_SMTP_USER','').strip(); password=''.join(os.environ.get('RA7_SMTP_PASSWORD','').split()); sender=os.environ.get('RA7_SMTP_FROM',user or '').strip()
-    use_resend=bool(resend_key and resend_sender)
-    if not use_resend and not all((host,user,password,sender)): return False,'email_service_not_configured'
-    now=time.time()
-    with db() as c:
-        exists=bool(c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone())
-        if purpose=='register' and exists: return False,'email_exists'
-        if purpose=='login' and not exists: return False,'invalid_login'
-        row=c.execute('SELECT last_sent FROM email_codes WHERE email=?',(email,)).fetchone()
-        if row and now-row['last_sent']<60: return False,'wait_before_retry'
-        code=f'{secrets.randbelow(1000000):06d}'
-        c.execute('INSERT OR REPLACE INTO email_codes(email,code_hash,expires,attempts,last_sent,purpose) VALUES(?,?,?,?,?,?)',(email,_hash(code),now+OTP_MINUTES*60,0,now,purpose))
-    msg=EmailMessage(); msg['Subject']='RA7 MUSIC verification code'; msg['From']=sender; msg['To']=email
-    msg.set_content(f'Your RA7 MUSIC verification code is: {code}\nIt expires in {OTP_MINUTES} minutes. If you did not request this, ignore this email.')
-    try:
-        if use_resend:
-            payload=json.dumps({'from':resend_sender,'to':[email],'subject':msg['Subject'],'text':msg.get_content()}).encode()
-            req=urllib.request.Request('https://api.resend.com/emails',data=payload,headers={'Authorization':'Bearer '+resend_key,'Content-Type':'application/json'},method='POST')
-            with urllib.request.urlopen(req,timeout=15) as response:
-                if response.status not in (200,201,202): raise RuntimeError('resend_rejected')
-        else:
-            port=int(os.environ.get('RA7_SMTP_PORT','587'))
-            if port==465:
-                with smtplib.SMTP_SSL(host,port,timeout=15) as smtp: smtp.login(user,password); smtp.send_message(msg)
-            else:
-                with smtplib.SMTP(host,port,timeout=15) as smtp: smtp.starttls(); smtp.login(user,password); smtp.send_message(msg)
-    except smtplib.SMTPAuthenticationError as exc:
-        logging.exception('RA7 Gmail SMTP authentication failed (SMTP code %s)', getattr(exc, 'smtp_code', 'unknown'))
-        with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
-        return False,'email_auth_failed'
-    except (smtplib.SMTPException, OSError, ValueError) as exc:
-        logging.exception('RA7 email transport failed (%s)', type(exc).__name__)
-        with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
-        return False,'email_connection_failed'
-    except Exception as exc:
-        logging.exception('RA7 unexpected email delivery failure (%s)', type(exc).__name__)
-        with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
-        return False,'email_send_failed'
-    return True,'sent'
-
-def request_login_code(email):
-    """Send a login OTP without requiring the account password.
-
-    Unknown, disabled, and unverified accounts receive the same outward response
-    as a valid request to avoid exposing which email addresses are registered.
-    """
-    email=email.strip().lower()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return False,'bad_email'
-    with db() as c:
-        row=c.execute('SELECT disabled,verified FROM users WHERE email=?',(email,)).fetchone()
-    if not row or row['disabled'] or not row['verified']:
-        return True,'sent'
-    return request_email_code(email,'login')
-
-def _consume_email_code(c,email,code,purpose):
-    row=c.execute('SELECT code_hash,expires,attempts,purpose FROM email_codes WHERE email=?',(email,)).fetchone()
-    if not row or row['purpose']!=purpose: return False
-    if row['expires']<time.time() or row['attempts']>=5:
-        c.execute('DELETE FROM email_codes WHERE email=?',(email,)); return False
-    if not hmac.compare_digest(row['code_hash'],_hash(str(code or '').strip())):
-        c.execute('UPDATE email_codes SET attempts=attempts+1 WHERE email=?',(email,)); return False
-    c.execute('DELETE FROM email_codes WHERE email=?',(email,))
-    return True
-
-def register(email,password,otp,raw_device,ip,fingerprint):
+def register(email,password,raw_device,ip,fingerprint):
     email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return None,'bad_email'
     if len(password)<10: return None,'weak_password'
     with db() as c:
-        if not _consume_email_code(c,email,otp,'register'): return None,'invalid_or_expired_code'
+        if c.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone(): return None,'email_exists'
         # No IP/device/fingerprint bans. Preserve owner-approved extra-account support.
         pro=c.execute('SELECT user_id FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()
         stored_dh=('extra:'+secrets.token_hex(16)) if pro or c.execute('SELECT 1 FROM users WHERE device_hash=?',(dh,)).fetchone() else dh
@@ -212,24 +140,20 @@ def register(email,password,otp,raw_device,ip,fingerprint):
             return None,'email_exists'
     return {'id':uid,'email':email,'points':points},'ok'
 
-def login(email,raw_device,ip,fingerprint,otp=None):
-    email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
+def login(email,password,raw_device,ip,fingerprint):
+    email=email.strip().lower(); password=str(password or ''); now=time.time(); dh=device_hash(raw_device)
     rate_key=_hash('login:'+str(ip or 'unknown')+':'+email)
     with db() as c:
         rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(rate_key,)).fetchone()
         if rate and now-rate['window_start']<900 and rate['attempts']>=20:
             return None,'rate_limited'
         u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
-        if not u or u['disabled'] or not u['verified']:
-            return None,'invalid_or_expired_code'
-        if not str(otp or '').strip():
-            return None,'verification_code_required'
-        if not _consume_email_code(c,email,otp,'login'):
-            row=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(rate_key,)).fetchone()
-            start=row['window_start'] if row and now-row['window_start']<900 else now
-            attempts=(row['attempts'] if row and now-row['window_start']<900 else 0)+1
+        valid=bool(u and not u['disabled'] and u['verified'] and _pw_ok(password,u['password_hash']))
+        if not valid:
+            start=rate['window_start'] if rate and now-rate['window_start']<900 else now
+            attempts=(rate['attempts'] if rate and now-rate['window_start']<900 else 0)+1
             c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(rate_key,start,attempts))
-            return None,'invalid_or_expired_code'
+            return None,'invalid_login'
         is_pro=bool(c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(u['id'],)).fetchone())
         extra_owner=c.execute('SELECT owner_id FROM extra_accounts WHERE user_id=?',(u['id'],)).fetchone()
         exempt=is_pro or bool(c.execute('SELECT 1 FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()) or bool(extra_owner and c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(extra_owner['owner_id'],)).fetchone())
