@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """RA7 MUSIC account, device, session, email verification and credits store."""
-import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3, smtplib, json, urllib.request
+import os, re, time, ipaddress, hmac, hashlib, secrets, sqlite3, smtplib, json, urllib.request, logging
 from contextlib import contextmanager
 from email.message import EmailMessage
 from pathlib import Path
@@ -127,7 +127,7 @@ def request_email_code(email, purpose='register'):
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return False,'bad_email'
     resend_key=os.environ.get('RA7_RESEND_API_KEY','').strip()
     resend_sender=os.environ.get('RA7_RESEND_FROM','').strip()
-    host=os.environ.get('RA7_SMTP_HOST'); user=os.environ.get('RA7_SMTP_USER'); password=os.environ.get('RA7_SMTP_PASSWORD'); sender=os.environ.get('RA7_SMTP_FROM',user or '')
+    host=os.environ.get('RA7_SMTP_HOST','').strip(); user=os.environ.get('RA7_SMTP_USER','').strip(); password=''.join(os.environ.get('RA7_SMTP_PASSWORD','').split()); sender=os.environ.get('RA7_SMTP_FROM',user or '').strip()
     use_resend=bool(resend_key and resend_sender)
     if not use_resend and not all((host,user,password,sender)): return False,'email_service_not_configured'
     now=time.time()
@@ -153,7 +153,16 @@ def request_email_code(email, purpose='register'):
                 with smtplib.SMTP_SSL(host,port,timeout=15) as smtp: smtp.login(user,password); smtp.send_message(msg)
             else:
                 with smtplib.SMTP(host,port,timeout=15) as smtp: smtp.starttls(); smtp.login(user,password); smtp.send_message(msg)
-    except Exception:
+    except smtplib.SMTPAuthenticationError as exc:
+        logging.exception('RA7 Gmail SMTP authentication failed (SMTP code %s)', getattr(exc, 'smtp_code', 'unknown'))
+        with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
+        return False,'email_auth_failed'
+    except (smtplib.SMTPException, OSError, ValueError) as exc:
+        logging.exception('RA7 email transport failed (%s)', type(exc).__name__)
+        with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
+        return False,'email_connection_failed'
+    except Exception as exc:
+        logging.exception('RA7 unexpected email delivery failure (%s)', type(exc).__name__)
         with db() as c: c.execute('DELETE FROM email_codes WHERE email=?',(email,))
         return False,'email_send_failed'
     return True,'sent'
