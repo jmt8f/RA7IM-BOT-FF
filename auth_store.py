@@ -167,12 +167,18 @@ def request_email_code(email, purpose='register'):
         return False,'email_send_failed'
     return True,'sent'
 
-def request_login_code(email,password):
+def request_login_code(email):
+    """Send a login OTP without requiring the account password.
+
+    Unknown, disabled, and unverified accounts receive the same outward response
+    as a valid request to avoid exposing which email addresses are registered.
+    """
     email=email.strip().lower()
-    with db() as c: row=c.execute('SELECT password_hash,disabled,verified FROM users WHERE email=?',(email,)).fetchone()
-    if not row or not _pw_ok(password,row['password_hash']): return False,'invalid_login'
-    if row['disabled']: return False,'account_disabled'
-    if not row['verified']: return False,'email_not_verified'
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return False,'bad_email'
+    with db() as c:
+        row=c.execute('SELECT disabled,verified FROM users WHERE email=?',(email,)).fetchone()
+    if not row or row['disabled'] or not row['verified']:
+        return True,'sent'
     return request_email_code(email,'login')
 
 def _consume_email_code(c,email,code,purpose):
@@ -206,31 +212,32 @@ def register(email,password,otp,raw_device,ip,fingerprint):
             return None,'email_exists'
     return {'id':uid,'email':email,'points':points},'ok'
 
-def login(email,password,raw_device,ip,fingerprint,otp=None):
+def login(email,raw_device,ip,fingerprint,otp=None):
     email=email.strip().lower(); now=time.time(); dh=device_hash(raw_device)
+    rate_key=_hash('login:'+str(ip or 'unknown')+':'+email)
     with db() as c:
-        rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fingerprint or email,)).fetchone()
-        if rate and now-rate['window_start']<900 and rate['attempts']>=20: return None,'rate_limited'
+        rate=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(rate_key,)).fetchone()
+        if rate and now-rate['window_start']<900 and rate['attempts']>=20:
+            return None,'rate_limited'
         u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
-        ok=bool(u and _pw_ok(password,u['password_hash']))
-        if not ok:
-            row=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(fingerprint or email,)).fetchone()
+        if not u or u['disabled'] or not u['verified']:
+            return None,'invalid_or_expired_code'
+        if not str(otp or '').strip():
+            return None,'verification_code_required'
+        if not _consume_email_code(c,email,otp,'login'):
+            row=c.execute('SELECT window_start,attempts FROM login_attempts WHERE ip_hash=?',(rate_key,)).fetchone()
             start=row['window_start'] if row and now-row['window_start']<900 else now
             attempts=(row['attempts'] if row and now-row['window_start']<900 else 0)+1
-            c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(fingerprint or email,start,attempts))
-            return None,'invalid_login'
-        if u['disabled']: return None,'account_disabled'
-        if not u['verified']: return None,'email_not_verified'
+            c.execute('INSERT OR REPLACE INTO login_attempts VALUES(?,?,?)',(rate_key,start,attempts))
+            return None,'invalid_or_expired_code'
         is_pro=bool(c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(u['id'],)).fetchone())
         extra_owner=c.execute('SELECT owner_id FROM extra_accounts WHERE user_id=?',(u['id'],)).fetchone()
         exempt=is_pro or bool(c.execute('SELECT 1 FROM pro_devices WHERE device_hash=?',(dh,)).fetchone()) or bool(extra_owner and c.execute('SELECT 1 FROM pro_users WHERE user_id=?',(extra_owner['owner_id'],)).fetchone())
         if exempt:
             c.execute('INSERT OR IGNORE INTO pro_devices VALUES(?,?)',(dh,u['id']))
         elif not hmac.compare_digest(u['device_hash'],dh):
-            if not _consume_email_code(c,email,otp,'login'):
-                return None,'device_verification_required'
             c.execute('UPDATE users SET device_hash=?,fingerprint_hash=NULL WHERE id=?',(dh,u['id']))
-        c.execute('DELETE FROM login_attempts WHERE ip_hash=?',(fingerprint or email,))
+        c.execute('DELETE FROM login_attempts WHERE ip_hash=?',(rate_key,))
         return {'id':u['id'],'email':u['email'],'points':u['points']},'ok'
 
 def logout(token):
